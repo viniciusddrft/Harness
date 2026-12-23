@@ -78,6 +78,7 @@ type ui struct {
 var commands = []struct{ name, desc string }{
 	{"/model", "switch model"},
 	{"/think", "set thinking level"},
+	{"/advisor", "choose a stronger model for advice, or ask it a question"},
 	{"/verify", "set the project test command (off to disable)"},
 	{"/resume", "open another conversation of this folder"},
 	{"/undo", "undo the file edits of the last request"},

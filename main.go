@@ -92,7 +92,9 @@ type app struct {
 	allow            map[string]bool // "sempre nesta sessão"
 	secrets          []string
 	undos            []map[string]*edited // um por pedido: arquivos que edit e write mudaram
-	notice           string               // recado para o modelo na próxima mensagem
+	adv              advisor
+	asks             int    // consultas ao conselheiro neste pedido
+	notice           string // recado para o modelo na próxima mensagem
 }
 
 type edited struct {
@@ -153,7 +155,7 @@ func (a *app) body() []byte {
 		"model": a.model, "stream": true, "return_progress": true,
 		"stream_options":       map[string]any{"include_usage": true},
 		"chat_template_kwargs": kw,
-		"tools":                json.RawMessage(toolsJSON),
+		"tools":                a.tools(),
 		"messages":             append([]msg{{Role: "system", Content: sys}}, a.msgs...),
 	}
 	// nem todo template entende reasoning_effort; o orçamento o llama-server corta em qualquer modelo
@@ -518,14 +520,22 @@ func (a *app) sandbox(cmd string, readOnly bool) []string {
 			}
 		}
 	}
+	return append(append(v, a.hide("")...), "--", "/run/harness", "__sandbox", cmd)
+}
+
+// hide são as opções do bwrap que escondem as pastas sensíveis, menos except.
+func (a *app) hide(except string) (v []string) {
 	for _, s := range a.secrets {
+		if s == except {
+			continue
+		}
 		if st, err := os.Stat(s); err == nil && st.IsDir() {
 			v = append(v, "--tmpfs", s)
 		} else if err == nil {
 			v = append(v, "--ro-bind", "/dev/null", s)
 		}
 	}
-	return append(v, "--", "/run/harness", "__sandbox", cmd)
+	return v
 }
 
 var secretEnv = regexp.MustCompile(`(?i)key|token|secret|passw`)
@@ -624,7 +634,7 @@ func (a *app) clip(s string) string {
 
 // ---------- ferramentas ----------
 
-var toolNames = map[string]string{"bash": "Bash", "read": "Read", "grep": "Search", "edit": "Edit", "write": "Write", "web_search": "Web Search", "web_fetch": "Fetch"}
+var toolNames = map[string]string{"bash": "Bash", "read": "Read", "grep": "Search", "edit": "Edit", "write": "Write", "web_search": "Web Search", "web_fetch": "Fetch", "advisor": "Advisor"}
 
 func plural(n int, s string) string {
 	if n != 1 {
@@ -637,14 +647,14 @@ func toolName(n string) string { return cmp.Or(toolNames[n], clean(n)) }
 
 func (a *app) tool(c call) (result string, abort bool) {
 	var p struct {
-		Command, Path, Old, New, Content, Pattern, Query, URL string
-		Timeout                                               int `json:"timeout_s"`
-		Offset, Limit                                         int
-		Sandbox                                               *bool
-		Bad                                                   bool `json:"bad_json"`
+		Command, Path, Old, New, Content, Pattern, Query, URL, Question string
+		Timeout                                                         int `json:"timeout_s"`
+		Offset, Limit                                                   int
+		Sandbox                                                         *bool
+		Bad                                                             bool `json:"bad_json"`
 	}
 	jsonErr := json.Unmarshal([]byte(c.Function.Arguments), &p)
-	name, arg := toolName(c.Function.Name), p.Command+p.Path+p.Query+p.URL
+	name, arg := toolName(c.Function.Name), p.Command+p.Path+p.Query+p.URL+p.Question
 	if p.Pattern != "" {
 		arg = strings.TrimSpace(p.Pattern + "  " + p.Path)
 	}
@@ -753,6 +763,23 @@ func (a *app) tool(c call) (result string, abort bool) {
 		}
 		finish(true, cmp.Or(show, fmt.Sprintf("%d chars", len(out))))
 		return a.clip(out), false
+	case "advisor":
+		if a.adv.model == "" {
+			return fail("the user turned the advisor off; go on without it", false)
+		}
+		if a.asks++; a.asks > maxAsks {
+			return fail("advisor limit for this request reached; go on with the advice you have", false)
+		}
+		name = "Advisor · " + a.adv.model
+		advice, abort, err := a.consult(p.Question)
+		if abort {
+			return fail("interrupted by user", true)
+		}
+		if err != nil {
+			return fail("error: "+err.Error(), false)
+		}
+		finish(true, advice)
+		return advice, false
 	}
 	return fail("error: unknown tool "+c.Function.Name, false)
 }
@@ -1315,6 +1342,7 @@ func (a *app) turn(input string) (done bool) {
 	}
 	a.sentMode = a.mode
 	input, a.notice = a.notice+input, ""
+	a.asks = 0
 	a.undos = append(a.undos, map[string]*edited{})
 	a.add(msg{Role: "user", Content: input})
 	stopped := func() { a.emit(dim + "  ⎿  " + red + "Interrupted" + dim + " · what should I do instead?") }
@@ -1500,6 +1528,8 @@ func (a *app) command(s string) bool {
 		a.say(dim, "⎿  New conversation")
 	case "/resume":
 		a.pickSession()
+	case "/advisor":
+		a.advisorCommand(arg)
 	case "/undo":
 		a.undo()
 	case "/compact":
@@ -1582,6 +1612,8 @@ func main() {
 	if r, _ := filepath.EvalSymlinks(a.state); !a.secret(r) {
 		a.secrets = append(a.secrets, r)
 	}
+
+	a.loadAdvisor()
 
 	restore, err := rawMode()
 	if err != nil {

@@ -26,6 +26,7 @@ Comandos que só existem dentro dele:
 - `/compact` troca a conversa por um resumo feito pelo modelo. A original continua salva. O harness avisa a partir de 80% do contexto.
 - `/undo` desfaz as edições de arquivo do último pedido. Vale para o que foi editado desde que o harness abriu; o que os comandos (bash) mudaram não volta.
 - `/resume` abre outra conversa salva da mesma pasta.
+- `/advisor` escolhe um modelo mais forte do Claude Code ou do Codex, usando o login que já existe neles. Depois, `/advisor <pergunta>` consulta esse modelo, e o modelo local também pode consultá-lo sozinho, até 3 vezes por pedido. `/advisor off` desliga. O conselheiro só lê. **Cada consulta manda a conversa para a Anthropic ou a OpenAI** e gasta o limite da sua conta.
 - `/model` e `/think` trocam o modelo e o raciocínio. `low` e `high` limitam o raciocínio a 2048 e 16384 tokens; `xhigh` não tem limite.
 
 Shift+Tab alterna os modos: perguntar, auto e plan. Dentro dele, `/help` mostra os atalhos.
