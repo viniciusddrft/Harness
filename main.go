@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"html"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"os"
@@ -90,6 +91,15 @@ type app struct {
 	diagErr          string          // por que o último diagrama não abriu
 	allow            map[string]bool // "sempre nesta sessão"
 	secrets          []string
+	undos            []map[string]*edited // um por pedido: arquivos que edit e write mudaram
+	notice           string               // recado para o modelo na próxima mensagem
+}
+
+type edited struct {
+	old     []byte
+	existed bool
+	perm    os.FileMode
+	now     string // como o harness deixou
 }
 
 // ---------- modelo ----------
@@ -881,6 +891,14 @@ func (a *app) save(name, path, content string) (string, bool) {
 			a.mode = modeAuto
 		}
 	}
+	e := &edited{perm: 0o644}
+	if i, err := os.Stat(real); err == nil {
+		if e.old, err = os.ReadFile(real); err != nil {
+			a.result(red, err.Error(), 5)
+			return "error: " + err.Error(), false
+		}
+		e.existed, e.perm = true, i.Mode().Perm()
+	}
 	if err := os.MkdirAll(filepath.Dir(real), 0o755); err != nil {
 		a.result(red, err.Error(), 5)
 		return "error: " + err.Error(), false
@@ -889,7 +907,66 @@ func (a *app) save(name, path, content string) (string, bool) {
 		a.result(red, err.Error(), 5)
 		return "error: " + err.Error(), false
 	}
+	if n := len(a.undos); n > 0 {
+		if first := a.undos[n-1][real]; first != nil {
+			e = first // o que vale é o estado antes do pedido
+		}
+		e.now = content
+		a.undos[n-1][real] = e
+	}
 	return "saved: " + real, false
+}
+
+// undo devolve os arquivos ao estado de antes do último pedido que mudou algum.
+func (a *app) undo() {
+	for len(a.undos) > 0 && len(a.undos[len(a.undos)-1]) == 0 {
+		a.undos = a.undos[:len(a.undos)-1]
+	}
+	a.emit("")
+	if len(a.undos) == 0 {
+		a.say(dim, "⎿  Nothing to undo (only file edits made since the harness was opened)")
+		return
+	}
+	files := a.undos[len(a.undos)-1]
+	var done []string
+	for _, p := range slices.Sorted(maps.Keys(files)) {
+		e := files[p]
+		show := p
+		if rel, err := filepath.Rel(a.cwd, p); err == nil && under(p, a.cwd) {
+			show = rel
+		}
+		cur, err := os.ReadFile(p)
+		if gone := errors.Is(err, os.ErrNotExist); gone && !e.existed {
+			delete(files, p) // já não existe, como antes
+			continue
+		} else if gone || err != nil || string(cur) != e.now {
+			if a.choose(dialog{title: "File changed since then", body: p, question: "Undo anyway and lose those later changes?", opts: []string{"No, keep the file", "Yes, undo"}}) != 1 {
+				a.say(warn, "kept %s", show)
+				continue
+			}
+		}
+		if e.existed {
+			os.MkdirAll(filepath.Dir(p), 0o755)
+			err = os.WriteFile(p, e.old, e.perm)
+		} else {
+			err = os.Remove(p)
+		}
+		if err != nil {
+			a.say(red, "✗ %v", err)
+			continue
+		}
+		delete(files, p)
+		done = append(done, show)
+		if e.existed {
+			a.say(dim, "⎿  Restored %s", show)
+		} else {
+			a.say(dim, "⎿  Deleted %s (it was new)", show)
+		}
+	}
+	if len(done) > 0 {
+		a.notice += "[harness: o usuário desfez suas mudanças em " + strings.Join(done, ", ") + ". Releia antes de editar.]\n"
+	}
+	a.say(dim, "   Changes made by commands (bash) are not undone")
 }
 
 // web recusa endereço local: páginas não podem mandar o agente mexer no roteador ou em serviços da máquina.
@@ -1111,7 +1188,7 @@ func (a *app) resume() error {
 	f.WriteString("\n") // se a última linha ficou pela metade, isola
 	a.sess = f
 	a.closeTurn("[session interrupted]")
-	mine := regexp.MustCompile(`^\[(modo plan|harness)[^\n]*\n`) // recados do harness, não do usuário
+	mine := regexp.MustCompile(`^(\[(modo plan|harness)[^\n]*\n)+`) // recados do harness, não do usuário
 	for _, m := range a.msgs {
 		if m.Role == "user" && !strings.HasPrefix(m.Content, "[harness]") {
 			m.Content = mine.ReplaceAllString(m.Content, "")
@@ -1163,6 +1240,8 @@ func (a *app) turn(input string) (done bool) {
 		input = "[modo plan encerrado: agora pode alterar arquivos.]\n" + input
 	}
 	a.sentMode = a.mode
+	input, a.notice = a.notice+input, ""
+	a.undos = append(a.undos, map[string]*edited{})
 	a.add(msg{Role: "user", Content: input})
 	stopped := func() { a.emit(dim + "  ⎿  " + red + "Interrupted" + dim + " · what should I do instead?") }
 	since, fails, redraws := time.Now(), 0, 0
@@ -1343,6 +1422,8 @@ func (a *app) command(s string) bool {
 		a.sentMode = modeAsk
 		a.emit("")
 		a.say(dim, "⎿  New conversation")
+	case "/undo":
+		a.undo()
 	case "/compact":
 		a.compact()
 	case "/model":

@@ -361,3 +361,38 @@ func TestCompact(t *testing.T) {
 		t.Error("a sessão antiga mudou")
 	}
 }
+
+func TestUndo(t *testing.T) {
+	a := testApp(t)
+	f, novo := filepath.Join(a.cwd, "a.txt"), filepath.Join(a.cwd, "d/novo.txt")
+	put(t, f, "um")
+	os.Chmod(f, 0o755)
+	read := func(p string) string { b, _ := os.ReadFile(p); return string(b) }
+	pedido := func() { a.undos = append(a.undos, map[string]*edited{}) }
+	pedido()
+	a.save("write", "a.txt", "dois")
+	pedido()
+	a.save("write", "a.txt", "tres")
+	a.save("write", "a.txt", "quatro")
+	a.save("write", "d/novo.txt", "x")
+	pedido() // pedido que não mudou nada
+	a.undo()
+	if read(f) != "dois" || exists(novo) || !strings.Contains(a.notice, "a.txt, d/novo.txt") {
+		t.Fatal(read(f), exists(novo), a.notice)
+	}
+	put(t, f, "mexi depois")
+	key := func(s string) {
+		go func() { time.Sleep(1300 * time.Millisecond); a.keys <- key{"text", s} }()
+	}
+	key("1")
+	a.undo()
+	if read(f) != "mexi depois" {
+		t.Fatal("sobrescreveu sem permissão")
+	}
+	key("2")
+	a.undo()
+	if i, _ := os.Stat(f); read(f) != "um" || i.Mode().Perm() != 0o755 {
+		t.Fatal(read(f), i.Mode())
+	}
+	a.undo()
+}
