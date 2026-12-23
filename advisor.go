@@ -70,7 +70,7 @@ func (a *app) supervised() bool { return a.adv.super && a.adv.model != "" && !a.
 // supervise consulta o supervisor. Se ele não responder, o usuário decide: "" = seguir sem ele.
 func (a *app) supervise(stage, question string, review bool) (advice string, abort bool) {
 	for {
-		advice, abort, err := a.consult(consultation{title: "Supervisor · " + a.adv.String() + " · " + stage, question: question, lines: 12, review: review})
+		advice, abort, err := a.consult(consultation{title: "Supervisor · " + a.adv.String() + " · " + stage, kind: stage, question: question, lines: 12, review: review})
 		if err == nil {
 			return advice, abort
 		}
@@ -309,6 +309,46 @@ func (a *app) advisorCmd(ctx context.Context) (*exec.Cmd, error) {
 	return c, nil
 }
 
+// logUsage guarda o gasto de cada consulta em advisor-usage.jsonl, para comparar depois.
+// Os tokens só chegam no fim: uma consulta interrompida fica com zero, mas pode ter gastado.
+func (a *app) logUsage(q consultation, p *progress, advice string, abort bool, err error) {
+	result, sess := cmp.Or(verdict(advice), "answered"), ""
+	switch {
+	case abort:
+		result = "interrupted"
+	case err != nil:
+		result = "failed"
+	case !q.review:
+		result = "answered"
+	}
+	if a.sess != nil {
+		sess = filepath.Base(a.sess.Name())
+	}
+	p.mu.Lock()
+	u := p.usage
+	p.mu.Unlock()
+	b, _ := json.Marshal(struct {
+		Time    time.Time `json:"time"`
+		Cwd     string    `json:"cwd"`
+		Session string    `json:"session"`
+		Local   string    `json:"local_model"`
+		Model   string    `json:"model"`
+		Effort  string    `json:"effort"`
+		Kind    string    `json:"kind"`
+		Result  string    `json:"result"`
+		Secs    float64   `json:"seconds"`
+		usage
+	}{p.start, a.cwd, sess, a.model, a.adv.model, a.adv.effort, q.kind, result, time.Since(p.start).Round(time.Millisecond).Seconds(), u})
+	f, err := os.OpenFile(filepath.Join(a.state, "advisor-usage.jsonl"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err == nil {
+		_, err = f.Write(append(b, '\n'))
+		f.Close()
+	}
+	if err != nil {
+		a.say(warn, "could not record the advisor usage: %v", err)
+	}
+}
+
 // consult faz a pergunta ao conselheiro, mostra o andamento e deixa a caixa final na conversa.
 func (a *app) consult(q consultation) (advice string, abort bool, err error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
@@ -319,6 +359,7 @@ func (a *app) consult(q consultation) (advice string, abort bool, err error) {
 		a.live = nil
 		a.consults++
 		a.consultT += time.Since(p.start)
+		a.logUsage(q, p, advice, abort, err)
 		foot := ""
 		switch {
 		case abort:
@@ -373,7 +414,7 @@ func (a *app) consult(q consultation) (advice string, abort bool, err error) {
 func (a *app) askAdvisor(question string) {
 	a.since, a.toks = time.Now(), 0
 	defer func() { a.busy, a.pend = "", "" }()
-	advice, abort, err := a.consult(consultation{title: "Advisor · " + a.adv.String() + " · you asked", ask: question, question: question})
+	advice, abort, err := a.consult(consultation{title: "Advisor · " + a.adv.String() + " · you asked", kind: "you asked", ask: question, question: question})
 	if abort || err != nil {
 		return
 	}

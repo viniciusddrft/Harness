@@ -773,7 +773,7 @@ func (a *app) tool(c call) (result string, abort bool) {
 		if a.asks++; a.asks > maxAsks {
 			return fail("advisor limit for this request reached; go on with the advice you have", false)
 		}
-		advice, abort, err := a.consult(consultation{title: "Advisor · " + a.adv.String() + " · asked by " + a.model, ask: p.Question, question: p.Question, lines: 12})
+		advice, abort, err := a.consult(consultation{title: "Advisor · " + a.adv.String() + " · asked by " + a.model, kind: "local model asked", ask: p.Question, question: p.Question, lines: 12})
 		if abort {
 			return "interrupted by user", true
 		}

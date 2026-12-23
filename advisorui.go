@@ -16,9 +16,19 @@ import (
 // consultation é uma consulta e como mostrá-la.
 type consultation struct {
 	title, ask string // cabeçalho; pergunta mostrada (vazia no supervisor)
+	kind       string // tipo de consulta, no registro de gasto
 	question   string // o que vai para o modelo
 	lines      int    // linhas da resposta na caixa; 0 = nenhuma
 	review     bool   // a resposta começa com um veredito
+}
+
+// usage é o gasto total da consulta. In não inclui o que veio do cache.
+type usage struct {
+	In         int     `json:"input"`
+	CacheWrite int     `json:"cache_write"`
+	CacheRead  int     `json:"cache_read"`
+	Out        int     `json:"output"`
+	USD        float64 `json:"usd,omitempty"` // preço de API equivalente; só o Claude informa
 }
 
 // progress lê os eventos JSON do CLI enquanto eles chegam. Write roda em outra goroutine.
@@ -32,7 +42,7 @@ type progress struct {
 	text   string // resposta parcial
 	answer string
 	fail   string
-	toks   int
+	usage  usage
 	raw    capped // o que não era evento, para explicar um erro
 }
 
@@ -65,9 +75,15 @@ var shellWrap = regexp.MustCompile(`^\S*sh -l?c '?((?s:.*?))'?$`)
 func (p *progress) event(l []byte) {
 	var e struct {
 		Type, Result, Message string
-		IsError               bool `json:"is_error"`
+		IsError               bool    `json:"is_error"`
+		USD                   float64 `json:"total_cost_usd"`
 		Usage                 struct {
-			Out int `json:"output_tokens"`
+			In     int `json:"input_tokens"`
+			Out    int `json:"output_tokens"`
+			Write  int `json:"cache_creation_input_tokens"` // claude
+			Read   int `json:"cache_read_input_tokens"`
+			WriteX int `json:"cache_write_input_tokens"` // codex: já somados em input_tokens
+			ReadX  int `json:"cached_input_tokens"`
 		}
 		Event struct { // claude: pedaços da resposta
 			Type  string
@@ -83,8 +99,8 @@ func (p *progress) event(l []byte) {
 		p.raw.Write(append(bytes.Clone(l), '\n'))
 		return
 	}
-	if e.Usage.Out > 0 {
-		p.toks = e.Usage.Out
+	if u := e.Usage; u.In+u.Out > 0 {
+		p.usage = usage{u.In - u.WriteX - u.ReadX, u.Write + u.WriteX, u.Read + u.ReadX, u.Out, e.USD}
 	}
 	switch e.Type {
 	case "stream_event":
@@ -150,8 +166,8 @@ func (p *progress) step(verb, arg string) {
 
 func (p *progress) info() string {
 	s := dur(time.Since(p.start))
-	if p.toks > 0 {
-		s += fmt.Sprintf(" · %d tokens", p.toks)
+	if p.usage.Out > 0 {
+		s += fmt.Sprintf(" · %d tokens", p.usage.Out)
 	}
 	return s
 }

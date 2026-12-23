@@ -201,6 +201,30 @@ func TestSupervisorLimits(t *testing.T) {
 	}
 }
 
+func TestUsageLog(t *testing.T) {
+	a := testApp(t)
+	fakeSupervisor(t, a, "Siga.", "APROVADO", "FALHA")
+	fakeModel(t, wrote, "pronto")
+	a.turn("crie")
+	a.consult(consultation{kind: "you asked", question: "x"})
+	b, _ := os.ReadFile(a.state + "/advisor-usage.jsonl")
+	ls := strings.Split(strings.TrimSpace(string(b)), "\n")
+	if len(ls) != 3 || !strings.Contains(ls[0], `"kind":"before starting","result":"answered"`) || !strings.Contains(ls[1], `"kind":"final review","result":"ok"`) || !strings.Contains(ls[2], `"result":"failed"`) {
+		t.Errorf("%s", b)
+	}
+	// o Claude conta o cache à parte; o Codex, dentro de input_tokens
+	for l, want := range map[string]usage{
+		`{"type":"result","result":"x","total_cost_usd":0.5,"usage":{"input_tokens":4,"cache_creation_input_tokens":20,"cache_read_input_tokens":90,"output_tokens":7}}`: {4, 20, 90, 7, 0.5},
+		`{"type":"turn.completed","usage":{"input_tokens":125,"cached_input_tokens":96,"cache_write_input_tokens":9,"output_tokens":5}}`:                                 {20, 9, 96, 5, 0},
+	} {
+		p := &progress{}
+		p.Write([]byte(l + "\n"))
+		if p.usage != want {
+			t.Errorf("%+v", p.usage)
+		}
+	}
+}
+
 func TestProgress(t *testing.T) {
 	p := &progress{cwd: "/p", start: time.Now()}
 	for _, s := range []string{
