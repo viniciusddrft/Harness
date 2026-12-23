@@ -308,3 +308,56 @@ func TestThinkBudget(t *testing.T) {
 		}
 	}
 }
+
+// fakeModel responde cada chamada com o próximo texto; "400" vira erro HTTP.
+func fakeModel(t *testing.T, replies ...string) *[]string {
+	var bodies []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		s := replies[min(len(bodies), len(replies)-1)]
+		bodies = append(bodies, string(b))
+		if s == "400" {
+			http.Error(w, "context", 400)
+			return
+		}
+		j, _ := json.Marshal(s)
+		fmt.Fprintf(w, "data: {\"choices\":[{\"delta\":{\"content\":%s}}]}\n\ndata: [DONE]\n\n", j)
+	}))
+	old := base
+	base = srv.URL
+	t.Cleanup(func() { base = old; srv.Close() })
+	return &bodies
+}
+
+func TestCompact(t *testing.T) {
+	a := testApp(t)
+	big := strings.Repeat("x", 5000)
+	a.add(msg{Role: "user", Content: "oi"})
+	a.add(msg{Role: "assistant", ToolCalls: []call{{ID: "1"}}})
+	a.add(msg{Role: "tool", ToolCallID: "1", Content: big})
+	a.add(msg{Role: "assistant", Content: "feito"})
+	first := a.sess.Name()
+
+	fakeModel(t, "400")
+	a.compact()
+	if len(a.msgs) != 4 || a.msgs[2].Content != big || a.sess.Name() != first {
+		t.Fatal("falhou e mesmo assim mexeu na conversa")
+	}
+	fakeModel(t, "")
+	a.compact()
+	if len(a.msgs) != 4 {
+		t.Fatal("aceitou resumo vazio")
+	}
+	bodies := fakeModel(t, "400", "o resumo")
+	time.Sleep(2 * time.Millisecond) // o nome da sessão é a hora em ms
+	a.compact()
+	if len(a.msgs) != 2 || !strings.HasSuffix(a.msgs[0].Content, "o resumo") || a.sess.Name() == first {
+		t.Fatalf("%+v", a.msgs)
+	}
+	if len(*bodies) != 2 || strings.Contains((*bodies)[1], big) {
+		t.Error("a segunda tentativa não encurtou as saídas")
+	}
+	if b, _ := os.ReadFile(first); strings.Count(string(b), "\n") != 4 {
+		t.Error("a sessão antiga mudou")
+	}
+}

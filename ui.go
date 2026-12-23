@@ -79,6 +79,7 @@ var commands = []struct{ name, desc string }{
 	{"/model", "switch model"},
 	{"/think", "set thinking level"},
 	{"/verify", "set the project test command (off to disable)"},
+	{"/compact", "replace the conversation with a summary"},
 	{"/new", "start a new conversation"},
 	{"/help", "show shortcuts"},
 	{"/quit", "exit"},

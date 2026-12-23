@@ -1177,7 +1177,7 @@ func (a *app) turn(input string) (done bool) {
 				a.emit("")
 				a.say(red, "✗ %v", err)
 				if a.nctx > 0 && a.used > a.nctx*9/10 {
-					a.say(warn, "  The context is almost full: start over with /new")
+					a.say(warn, "  The context is almost full: try /compact, or start over with /new")
 				}
 				note = "[connection to the model failed]"
 			}
@@ -1211,6 +1211,9 @@ func (a *app) turn(input string) (done bool) {
 		failure, abort := a.check(since)
 		if failure == "" || abort {
 			a.emit("\n" + dim + "✻ Done in " + dur(time.Since(a.since)))
+			if a.nctx > 0 && a.used >= a.nctx*8/10 {
+				a.say(warn, "Context is %d%% full: /compact replaces the conversation with a summary", 100*a.used/a.nctx)
+			}
 			return !abort
 		}
 		if fails++; fails > 3 {
@@ -1225,6 +1228,68 @@ func (a *app) turn(input string) (done bool) {
 var thinkLevels = []string{"off", "low", "high", "xhigh"} // o painel do llm (~/Meus projetos/llm/src) usa os mesmos
 
 var verbs = []string{"Thinking", "Pondering", "Cooking", "Tinkering", "Scheming", "Brewing", "Mulling"}
+
+const compactPrompt = `[harness] A conversa vai ser trocada por um resumo seu, e você só terá esse resumo para continuar.
+Escreva-o agora, sem chamar ferramentas e sem perguntar nada, com:
+1. o que o usuário pediu e as preferências dele;
+2. as decisões tomadas e o porquê;
+3. os arquivos lidos ou alterados (caminhos) e o que mudou em cada um;
+4. comandos e testes importantes e o resultado real deles;
+5. o que falta fazer.
+Seja específico e não invente.`
+
+// compact troca a conversa por um resumo feito pelo modelo, em uma sessão nova. Se falhar, nada muda.
+func (a *app) compact() {
+	if len(a.msgs) == 0 {
+		a.emit("")
+		a.say(dim, "⎿  Nothing to compact yet")
+		return
+	}
+	a.since, a.toks, a.verb = time.Now(), 0, "Compacting"
+	defer func() { a.busy, a.pend = "", "" }()
+	old, before := a.msgs, a.used
+	a.msgs = append(slices.Clone(old), msg{Role: "user", Content: compactPrompt})
+	m, err := a.complete()
+	var fatal fatalErr
+	if errors.As(err, &fatal) { // contexto já cheio: tenta de novo sem o miolo das saídas de ferramenta
+		for i := range a.msgs {
+			if r := []rune(a.msgs[i].Content); a.msgs[i].Role == "tool" && len(r) > 600 {
+				a.msgs[i].Content = string(r[:300]) + "\n[…]\n" + string(r[len(r)-300:])
+			}
+		}
+		m, err = a.complete()
+	}
+	a.msgs, a.used = old, before
+	sum := strings.TrimSpace(m.Content)
+	switch {
+	case errors.Is(err, errAbort):
+		a.emit("")
+		a.say(warn, "Interrupted: the conversation was not changed")
+		return
+	case err != nil:
+		a.emit("")
+		a.say(red, "✗ Could not compact, the conversation was not changed: %v", err)
+		return
+	case sum == "" || len(m.ToolCalls) > 0:
+		a.emit("")
+		a.say(red, "✗ The model did not write a summary; the conversation was not changed")
+		return
+	}
+	a.reset()
+	a.add(msg{Role: "user", Content: "[harness] Resumo da conversa até aqui:\n" + sum})
+	a.add(msg{Role: "assistant", Content: "Certo, continuo a partir desse resumo."})
+	a.emit("")
+	a.say(dim, "⎿  Compacted. The full conversation is still saved")
+}
+
+// reset esquece a conversa atual; a sessão continua no disco.
+func (a *app) reset() {
+	a.msgs, a.used = nil, 0
+	if a.sess != nil {
+		a.sess.Close()
+		a.sess = nil
+	}
+}
 
 // setModel troca de modelo; "" pega o carregado.
 func (a *app) setModel(id string) bool {
@@ -1274,13 +1339,12 @@ func (a *app) command(s string) bool {
 	case "/quit", "/exit":
 		return false
 	case "/new", "/clear":
-		a.msgs, a.used, a.sentMode = nil, 0, modeAsk
-		if a.sess != nil {
-			a.sess.Close()
-			a.sess = nil
-		}
+		a.reset()
+		a.sentMode = modeAsk
 		a.emit("")
 		a.say(dim, "⎿  New conversation")
+	case "/compact":
+		a.compact()
 	case "/model":
 		if arg != "" && a.setModel(arg) || arg == "" && a.pickModel() {
 			a.emit("")
