@@ -241,7 +241,7 @@ func TestTurn(t *testing.T) {
 	// retomar a sessão do disco dá o mesmo histórico
 	b := testApp(t)
 	b.cwd, b.state = a.cwd, a.state
-	if err := b.resume(); err != nil || len(b.msgs) != len(a.msgs) {
+	if err := b.resume(""); err != nil || len(b.msgs) != len(a.msgs) {
 		t.Error(err, len(b.msgs))
 	}
 	// sessão morta no meio de uma chamada volta válida
@@ -249,7 +249,7 @@ func TestTurn(t *testing.T) {
 	b.add(msg{Role: "tool", ToolCallID: "1"})
 	c := testApp(t)
 	c.cwd, c.state = a.cwd, a.state
-	c.resume()
+	c.resume("")
 	if k := len(c.msgs); c.msgs[k-2].ToolCallID != "2" || c.msgs[k-1].Role != "assistant" {
 		t.Error("sessão interrompida voltou quebrada")
 	}
@@ -395,4 +395,30 @@ func TestUndo(t *testing.T) {
 		t.Fatal(read(f), i.Mode())
 	}
 	a.undo()
+}
+
+func TestSessions(t *testing.T) {
+	a := testApp(t)
+	a.add(msg{Role: "user", Content: "[modo plan: só leitura.]\nprimeira\nconversa"})
+	a.add(msg{Role: "assistant", Content: "ok"})
+	one := a.sess.Name()
+	a.reset()
+	time.Sleep(5 * time.Millisecond)
+	a.add(msg{Role: "user", Content: summaryNote + "tudo certo"})
+	two := a.sess.Name()
+	a.reset()
+	os.Chtimes(one, time.Time{}, time.Now().Add(-time.Hour))
+	ss := a.sessions()
+	if len(ss) != 2 || ss[0].path != two || ss[0].first != "(summary) tudo certo" || ss[1].first != "primeira conversa" {
+		t.Fatalf("%+v", ss)
+	}
+	a.resume("")
+	go func() { time.Sleep(1300 * time.Millisecond); a.keys <- key{"text", "1"} }()
+	a.pickSession() // a aberta não aparece na lista
+	if a.sess.Name() != one || len(a.msgs) != 2 {
+		t.Fatal(a.sess.Name(), len(a.msgs))
+	}
+	if ss := a.sessions(); ss[0].path != one { // reaberta vira a última usada
+		t.Error("-c não abriria a última usada")
+	}
 }

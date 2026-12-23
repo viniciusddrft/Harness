@@ -1165,15 +1165,89 @@ func (a *app) sessDir() string {
 	return filepath.Join(a.state, "sessions", strings.ReplaceAll(a.cwd, "/", "-"))
 }
 
-func (a *app) resume() error {
+// harnessNote são os recados do harness antes do texto do usuário.
+var harnessNote = regexp.MustCompile(`^(\[(modo plan|harness)[^\n]*\n)+`)
+
+type session struct {
+	path, first string
+	when        time.Time
+}
+
+// sessions lista as conversas salvas desta pasta, da usada por último para a mais antiga.
+func (a *app) sessions() (out []session) {
 	fs, _ := filepath.Glob(filepath.Join(a.sessDir(), "*.jsonl"))
-	if len(fs) == 0 {
-		return errors.New("no saved session in this folder")
+	for _, p := range fs {
+		i, err := os.Stat(p)
+		if err != nil {
+			continue
+		}
+		f, err := os.Open(p)
+		if err != nil {
+			continue
+		}
+		s := session{path: p, when: i.ModTime()}
+		for r := bufio.NewReader(f); s.first == "" && err == nil; {
+			var l []byte
+			l, err = r.ReadBytes('\n')
+			var m msg
+			if json.Unmarshal(l, &m) == nil && m.Role == "user" {
+				if t, ok := strings.CutPrefix(m.Content, summaryNote); ok {
+					s.first = "(summary) " + t
+				} else {
+					s.first = harnessNote.ReplaceAllString(m.Content, "")
+				}
+				s.first = strings.Join(strings.Fields(s.first), " ")
+			}
+		}
+		f.Close()
+		if s.first != "" {
+			out = append(out, s)
+		}
 	}
-	f, err := os.OpenFile(slices.Max(fs), os.O_RDWR|os.O_APPEND, 0o600)
+	slices.SortStableFunc(out, func(x, y session) int {
+		return cmp.Or(y.when.Compare(x.when), strings.Compare(y.path, x.path))
+	})
+	return out
+}
+
+func (a *app) pickSession() {
+	var ss []session
+	d := dialog{title: "Resume", question: "Which conversation?"}
+	_, h := size()
+	for _, s := range a.sessions() {
+		if a.sess != nil && a.sess.Name() == s.path || len(ss) >= max(h-10, 5) {
+			continue
+		}
+		ss = append(ss, s)
+		d.opts = append(d.opts, s.when.Format("02/01 15:04")+" · "+s.first)
+	}
+	a.emit("")
+	if len(ss) == 0 {
+		a.say(dim, "⎿  No other saved conversation in this folder")
+		return
+	}
+	if i := a.choose(d); i >= 0 {
+		if err := a.resume(ss[i].path); err != nil {
+			a.say(warn, "%v", err)
+		}
+	}
+}
+
+// resume abre uma conversa salva; "" = a usada por último.
+func (a *app) resume(path string) error {
+	if path == "" {
+		ss := a.sessions()
+		if len(ss) == 0 {
+			return errors.New("no saved session in this folder")
+		}
+		path = ss[0].path
+	}
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_APPEND, 0o600)
 	if err != nil {
 		return err
 	}
+	a.reset()
+	a.sentMode = modeAsk
 	r := bufio.NewReader(f)
 	for {
 		l, err := r.ReadBytes('\n')
@@ -1188,10 +1262,9 @@ func (a *app) resume() error {
 	f.WriteString("\n") // se a última linha ficou pela metade, isola
 	a.sess = f
 	a.closeTurn("[session interrupted]")
-	mine := regexp.MustCompile(`^(\[(modo plan|harness)[^\n]*\n)+`) // recados do harness, não do usuário
 	for _, m := range a.msgs {
 		if m.Role == "user" && !strings.HasPrefix(m.Content, "[harness]") {
-			m.Content = mine.ReplaceAllString(m.Content, "")
+			m.Content = harnessNote.ReplaceAllString(m.Content, "")
 			a.hist = append(a.hist, m.Content)
 			a.hi = len(a.hist)
 		}
@@ -1201,7 +1274,7 @@ func (a *app) resume() error {
 			continue
 		}
 		if m.Role == "user" {
-			a.userMsg(mine.ReplaceAllString(m.Content, ""))
+			a.userMsg(harnessNote.ReplaceAllString(m.Content, ""))
 		} else if m.Role == "assistant" && m.Content != "" {
 			a.text(m.Content)
 			a.textEnd()
@@ -1308,6 +1381,8 @@ var thinkLevels = []string{"off", "low", "high", "xhigh"} // o painel do llm (~/
 
 var verbs = []string{"Thinking", "Pondering", "Cooking", "Tinkering", "Scheming", "Brewing", "Mulling"}
 
+const summaryNote = "[harness] Resumo da conversa até aqui:\n"
+
 const compactPrompt = `[harness] A conversa vai ser trocada por um resumo seu, e você só terá esse resumo para continuar.
 Escreva-o agora, sem chamar ferramentas e sem perguntar nada, com:
 1. o que o usuário pediu e as preferências dele;
@@ -1355,7 +1430,7 @@ func (a *app) compact() {
 		return
 	}
 	a.reset()
-	a.add(msg{Role: "user", Content: "[harness] Resumo da conversa até aqui:\n" + sum})
+	a.add(msg{Role: "user", Content: summaryNote + sum})
 	a.add(msg{Role: "assistant", Content: "Certo, continuo a partir desse resumo."})
 	a.emit("")
 	a.say(dim, "⎿  Compacted. The full conversation is still saved")
@@ -1422,6 +1497,8 @@ func (a *app) command(s string) bool {
 		a.sentMode = modeAsk
 		a.emit("")
 		a.say(dim, "⎿  New conversation")
+	case "/resume":
+		a.pickSession()
 	case "/undo":
 		a.undo()
 	case "/compact":
@@ -1528,7 +1605,7 @@ func main() {
 		a.say(warn, "Unknown model: %s", *model)
 	}
 	if cont {
-		if err := a.resume(); err != nil {
+		if err := a.resume(""); err != nil {
 			a.say(warn, "%v", err)
 		}
 	}
