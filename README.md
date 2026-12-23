@@ -16,11 +16,20 @@ O sandbox dos comandos usa o `bwrap` (bubblewrap) e o Landlock, então só funci
 harness                 # usa o modelo que estiver carregado
 harness -m <modelo>     # escolhe o modelo
 harness -t high         # raciocínio: off, low, high, xhigh
-harness -c              # retoma a última conversa da pasta
+harness -c              # retoma a última conversa usada na pasta
 ```
 
 O servidor padrão é `http://127.0.0.1:9931`; para usar outro, defina `HARNESS_URL`.
 
+Comandos que só existem dentro dele:
+
+- `/compact` troca a conversa por um resumo feito pelo modelo. A original continua salva. O harness avisa a partir de 80% do contexto.
+- `/undo` desfaz as edições de arquivo do último pedido. Vale para o que foi editado desde que o harness abriu; o que os comandos (bash) mudaram não volta.
+- `/resume` abre outra conversa salva da mesma pasta.
+- `/model` e `/think` trocam o modelo e o raciocínio. `low` e `high` limitam o raciocínio a 2048 e 16384 tokens; `xhigh` não tem limite.
+
 Shift+Tab alterna os modos: perguntar, auto e plan. Dentro dele, `/help` mostra os atalhos.
+
+Testes: `go test .`
 
 `mermaid.min.js` é do projeto Mermaid; a licença está em `mermaid.LICENSE`.
