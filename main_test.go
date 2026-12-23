@@ -320,6 +320,11 @@ func fakeModel(t *testing.T, replies ...string) *[]string {
 			http.Error(w, "context", 400)
 			return
 		}
+		if args, ok := strings.CutPrefix(s, "TOOL"); ok { // chama write com esses argumentos
+			j, _ := json.Marshal(args)
+			fmt.Fprintf(w, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c\",\"function\":{\"name\":\"write\",\"arguments\":%s}}]}}]}\n\ndata: [DONE]\n\n", j)
+			return
+		}
 		j, _ := json.Marshal(s)
 		fmt.Fprintf(w, "data: {\"choices\":[{\"delta\":{\"content\":%s}}]}\n\ndata: [DONE]\n\n", j)
 	}))

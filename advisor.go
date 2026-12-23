@@ -4,12 +4,12 @@ package main
 // que lê a conversa e opina. Ele só lê; quem age continua sendo o modelo local.
 
 import (
-	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -19,11 +19,15 @@ import (
 	"time"
 )
 
-type advisor struct{ cli, model, effort string }
+type advisor struct {
+	cli, model, effort string
+	super              bool // supervisor: o harness consulta sempre, sem depender do modelo local
+}
 
 const (
 	maxAsks       = 3 // consultas do modelo local por pedido: a conta é a do usuário
 	maxTranscript = 60000
+	maxFixes      = 2 // correções que o supervisor pode pedir antes de o harness desistir
 )
 
 // Só entra na lista de ferramentas com um conselheiro escolhido, para não gastar contexto à toa.
@@ -38,7 +42,61 @@ var (
 	effortLevels = []string{"low", "medium", "high", "xhigh", "max"}
 )
 
+// guideNote separa o pedido do usuário da orientação do supervisor, na mesma mensagem.
+const guideNote = "\n\n[harness] Orientação do supervisor para este pedido:\n"
+
+const guideAsk = `O usuário acabou de fazer o pedido abaixo e o agente vai começar agora. Oriente-o antes: a abordagem, os riscos e como conferir o resultado. Se for conversa ou algo simples, responda só "Siga."
+
+Pedido:
+`
+
+const reviewAsk = `O agente diz que terminou o pedido abaixo. Revise o trabalho: leia os arquivos alterados se puder e confira se o pedido foi atendido e testado de verdade.
+A primeira linha da resposta deve ser só APROVADO ou CORRIGIR. Use CORRIGIR apenas para problema real (pedido não atendido, erro, afirmação sem teste), nunca por estilo ou melhoria opcional, e diga exatamente o que corrigir.
+Teste rodado por comando, com o resultado na conversa, vale como teste: só exija arquivo de teste se o usuário pediu um ou se o projeto já tem testes para isso.
+
+Pedido:
+`
+
 func (v advisor) String() string { return v.model + " · " + v.effort }
+
+// userText é só o que o usuário escreveu, sem os recados do harness.
+func userText(s string) string {
+	s, _, _ = strings.Cut(s, guideNote)
+	return harnessNote.ReplaceAllString(s, "")
+}
+
+func (a *app) supervised() bool { return a.adv.super && a.adv.model != "" && !a.unwatched }
+
+// supervise consulta o supervisor. Se ele não responder, o usuário decide: "" = seguir sem ele.
+func (a *app) supervise(stage, question string, review bool) (advice string, abort bool) {
+	for {
+		advice, abort, err := a.consult(consultation{title: "Supervisor · " + a.adv.String() + " · " + stage, question: question, lines: 12, review: review})
+		if err == nil {
+			return advice, abort
+		}
+		switch a.choose(dialog{title: "The supervisor did not answer", question: "What now?", opts: []string{"Try again", "Finish this request without the supervisor", "Stop"}}) {
+		case 0:
+		case 1:
+			a.unwatched = true
+			return "", false
+		default:
+			return "", true
+		}
+	}
+}
+
+// review pede a revisão final. fix = o que corrigir; "" = nada a corrigir.
+func (a *app) review(request string) (fix string, abort bool) {
+	q := reviewAsk + request
+	if n := len(a.undos); n > 0 && len(a.undos[n-1]) > 0 {
+		q += "\n\nArquivos alterados com edit e write:\n" + strings.Join(slices.Sorted(maps.Keys(a.undos[n-1])), "\n")
+	}
+	advice, abort := a.supervise("final review", q, true)
+	if verdict(advice) != "fix" {
+		return "", abort
+	}
+	return advice, abort
+}
 
 func (a *app) tools() json.RawMessage {
 	if a.adv.model == "" {
@@ -51,8 +109,8 @@ func (a *app) advisorFile() string { return filepath.Join(a.state, "advisor") }
 
 func (a *app) loadAdvisor() {
 	b, _ := os.ReadFile(a.advisorFile())
-	if f := strings.Fields(string(b)); len(f) == 3 {
-		a.adv = advisor{f[0], f[1], f[2]}
+	if f := strings.Fields(string(b)); len(f) >= 3 {
+		a.adv = advisor{f[0], f[1], f[2], len(f) > 3 && f[3] == "supervisor"}
 	}
 }
 
@@ -64,7 +122,11 @@ func (a *app) setAdvisor(v advisor) {
 			err = nil
 		}
 	} else {
-		err = os.WriteFile(a.advisorFile(), []byte(v.cli+" "+v.model+" "+v.effort+"\n"), 0o600)
+		s := v.cli + " " + v.model + " " + v.effort
+		if v.super {
+			s += " supervisor"
+		}
+		err = os.WriteFile(a.advisorFile(), []byte(s+"\n"), 0o600)
 	}
 	a.emit("")
 	if err != nil {
@@ -74,8 +136,13 @@ func (a *app) setAdvisor(v advisor) {
 		a.say(dim, "⎿  Advisor: off")
 		return
 	}
+	to := map[string]string{"claude": "Anthropic", "codex": "OpenAI"}[v.cli]
+	if v.super {
+		a.say(dim, "⎿  Supervisor: %s. It guides every request before the local model starts and reviews the work before it is done. Every message you send uses your limits and sends the conversation to %s.", v, to)
+		return
+	}
 	a.say(dim, "⎿  Advisor: %s. The local model can now ask it for help, up to %d times per request, and /advisor <question> asks it yourself. Each time, the conversation is sent to %s.",
-		v, maxAsks, map[string]string{"claude": "Anthropic", "codex": "OpenAI"}[v.cli])
+		v, maxAsks, to)
 }
 
 // codexModels pergunta ao próprio Codex o que esta conta pode usar.
@@ -157,6 +224,16 @@ func (a *app) pickEffort(v advisor) bool {
 		return false
 	}
 	v.effort = effortLevels[i]
+	d = dialog{title: "Advisor: " + v.String(), question: "When should it be used?", opts: []string{
+		"On demand: when the local model or you ask",
+		"Supervisor: always. Guides every request and reviews the work before it is done"}}
+	if a.adv.super {
+		d.sel = 1
+	}
+	if i = a.choose(d); i < 0 {
+		return false
+	}
+	v.super = i == 1
 	a.setAdvisor(v)
 	return true
 }
@@ -203,98 +280,106 @@ func (a *app) transcript() string {
 	return strings.Join(append([]string{first}, parts[i:]...), "\n\n")
 }
 
-// advisorCmd monta o comando; answer é o arquivo da resposta, ou "" se ela sai no stdout.
-func (a *app) advisorCmd(ctx context.Context) (c *exec.Cmd, answer string, err error) {
+// advisorCmd monta o comando; os dois CLIs contam em JSON o que estão fazendo.
+func (a *app) advisorCmd(ctx context.Context) (*exec.Cmd, error) {
 	bin, err := exec.LookPath(a.adv.cli)
 	if err != nil {
-		return nil, "", fmt.Errorf("%s was not found", a.adv.cli)
+		return nil, fmt.Errorf("%s was not found", a.adv.cli)
 	}
 	if a.adv.cli == "claude" {
 		tools := "Read,Grep,Glob" // --restricted prende essas três à pasta do projeto
 		if a.wideCwd() {
 			tools = ""
 		}
-		c = exec.CommandContext(ctx, bin, "-p", "--model", a.adv.model, "--effort", a.adv.effort, "--restricted", "--safe-mode",
-			"--strict-mcp-config", "--no-session-persistence", "--system-prompt", advisorPrompt, "--tools", tools)
+		c := exec.CommandContext(ctx, bin, "-p", "--model", a.adv.model, "--effort", a.adv.effort, "--restricted", "--safe-mode",
+			"--strict-mcp-config", "--no-session-persistence", "--output-format", "stream-json", "--verbose", "--include-partial-messages",
+			"--system-prompt", advisorPrompt, "--tools", tools)
 		c.Env = slices.DeleteFunc(os.Environ(), func(s string) bool { // harness aberto de dentro do Claude Code
 			return strings.HasPrefix(s, "CLAUDECODE=") || strings.HasPrefix(s, "CLAUDE_CODE_ENTRYPOINT=")
 		})
-		return c, "", nil
+		return c, nil
 	}
-	f, err := os.CreateTemp("", "harness-advisor-*.txt")
-	if err != nil {
-		return nil, "", err
-	}
-	f.Close()
 	// o "read-only" do Codex lê o disco todo: o bwrap esconde as pastas sensíveis, menos a dele
 	own, _ := filepath.EvalSymlinks(filepath.Join(a.home, ".codex"))
 	v := append([]string{"--dev-bind", "/", "/", "--die-with-parent", "--chdir", a.cwd}, a.hide(own)...)
-	v = append(v, "--", bin, "exec", "-m", a.adv.model, "-c", "model_reasoning_effort="+a.adv.effort, "-s", "read-only", "--ephemeral",
-		"--skip-git-repo-check", "--ignore-user-config", "--ignore-rules", "--color", "never", "-o", f.Name(), "-")
-	c = exec.CommandContext(ctx, "bwrap", v...)
+	v = append(v, "--", bin, "exec", "--json", "-m", a.adv.model, "-c", "model_reasoning_effort="+a.adv.effort, "-s", "read-only", "--ephemeral",
+		"--skip-git-repo-check", "--ignore-user-config", "--ignore-rules", "--color", "never", "-")
+	c := exec.CommandContext(ctx, "bwrap", v...)
 	c.Env = slices.DeleteFunc(os.Environ(), func(s string) bool { n, _, _ := strings.Cut(s, "="); return secretEnv.MatchString(n) })
-	return c, f.Name(), nil
+	return c, nil
 }
 
-// consult faz a pergunta ao conselheiro e espera a resposta.
-func (a *app) consult(question string) (advice string, abort bool, err error) {
+// consult faz a pergunta ao conselheiro, mostra o andamento e deixa a caixa final na conversa.
+func (a *app) consult(q consultation) (advice string, abort bool, err error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
-	c, file, err := a.advisorCmd(ctx)
+	p := &progress{cwd: a.cwd, start: time.Now(), now: "Starting"}
+	a.pend, a.live = "", func() string { return p.live(q) }
+	defer func() { // sempre fica registro de que a consulta aconteceu
+		a.live = nil
+		a.consults++
+		a.consultT += time.Since(p.start)
+		foot := ""
+		switch {
+		case abort:
+			foot = red + "Interrupted" + dim + " · " + p.info()
+		case err != nil:
+			foot = red + "✗ No answer" + dim + " · " + p.info()
+		default:
+			a.emit(p.done(q, advice))
+			a.last = advice
+			return
+		}
+		var body []string
+		if err != nil {
+			w, _ := size()
+			for _, l := range wrap(clean(err.Error()), w-4) {
+				body = append(body, red+l)
+			}
+		}
+		a.emit(p.box(q, body, foot))
+	}()
+	c, err := a.advisorCmd(ctx)
 	if err != nil {
 		return "", false, err
 	}
-	if file != "" {
-		defer os.Remove(file)
-	}
-	in := "# Pasta do projeto\n" + a.cwd + "\n\n# Conversa\n" + a.transcript() + "\n\n# Pergunta\n" + question + "\n"
+	in := "# Pasta do projeto\n" + a.cwd + "\n\n# Conversa\n" + a.transcript() + "\n\n# Pergunta\n" + q.question + "\n"
 	if a.adv.cli == "codex" {
 		in = advisorPrompt + "\n\n" + in
 	}
-	var out bytes.Buffer
 	var log capped
-	c.Dir, c.Stdin, c.Stdout, c.Stderr = a.cwd, strings.NewReader(in), &out, &log
+	c.Dir, c.Stdin, c.Stdout, c.Stderr = a.cwd, strings.NewReader(in), p, &log
 	c.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	c.Cancel = func() error { return syscall.Kill(-c.Process.Pid, syscall.SIGKILL) }
 	c.WaitDelay = 2 * time.Second
 	if a.wait("Asking "+a.adv.model, cancel, func() { err = c.Run() }) {
 		return "", true, nil
 	}
+	p.end()
 	if ctx.Err() != nil {
 		return "", false, errors.New("the advisor took more than 10 minutes")
 	}
-	res := out.String()
-	if file != "" {
-		b, _ := os.ReadFile(file)
-		res = string(b)
+	if res := strings.TrimSpace(p.answer); err == nil && p.fail == "" && res != "" {
+		return res, false, nil
 	}
-	if res = strings.TrimSpace(res); err != nil || res == "" {
-		why := strings.TrimSpace(strings.TrimSpace(string(log.b)) + "\n" + strings.TrimSpace(out.String()))
-		if r := []rune(why); len(r) > 600 {
-			why = "…" + string(r[len(r)-600:])
-		}
-		return "", false, fmt.Errorf("the advisor did not answer (%v)\n%s", cmp.Or(err, errors.New("empty answer")), why)
+	why := cmp.Or(p.fail, strings.TrimSpace(string(log.b)+"\n"+string(p.raw.b)), "empty answer")
+	if r := []rune(why); len(r) > 600 {
+		why = "…" + string(r[len(r)-600:])
 	}
-	return res, false, nil
+	return "", false, errors.New(why)
 }
 
 // askAdvisor é o /advisor <pergunta>: mostra a resposta e a deixa na conversa para o modelo local.
 func (a *app) askAdvisor(question string) {
 	a.since, a.toks = time.Now(), 0
 	defer func() { a.busy, a.pend = "", "" }()
-	a.emit(toolHead(purple, "Advisor", a.adv.String()+": "+question))
-	advice, abort, err := a.consult(question)
-	if abort {
-		a.emit(dim + "  ⎿  " + red + "Interrupted")
-		return
-	}
-	if err != nil {
-		a.say(red, "✗ %v", err)
+	advice, abort, err := a.consult(consultation{title: "Advisor · " + a.adv.String() + " · you asked", ask: question, question: question})
+	if abort || err != nil {
 		return
 	}
 	a.text(advice)
 	a.textEnd()
-	a.emit("\n" + dim + "✻ Advice from " + a.adv.model + " in " + dur(time.Since(a.since)) + " · the local model will see it in your next message")
+	a.emit("\n" + dim + "✻ The local model will see this advice in your next message")
 	a.add(msg{Role: "user", Content: "[harness] O usuário consultou o conselheiro " + a.adv.model + ".\nPergunta: " + question + "\n\nResposta:\n" + advice})
 	a.add(msg{Role: "assistant", Content: "Certo, vou levar esse conselho em conta."})
 }
@@ -306,6 +391,15 @@ func (a *app) advisorCommand(arg string) {
 	}
 	if arg == "" {
 		a.pickAdvisor()
+		return
+	}
+	if super := arg == "supervisor"; super || arg == "on-demand" {
+		if v := a.adv; v.model != "" {
+			v.super = super
+			a.setAdvisor(v)
+		} else {
+			a.pickAdvisor()
+		}
 		return
 	}
 	if v, ok := asModel(arg); ok {

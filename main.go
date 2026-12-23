@@ -93,6 +93,9 @@ type app struct {
 	secrets          []string
 	undos            []map[string]*edited // um por pedido: arquivos que edit e write mudaram
 	adv              advisor
+	unwatched        bool // o usuário dispensou o supervisor neste pedido
+	consults         int  // consultas neste pedido, de qualquer tipo, e o tempo delas
+	consultT         time.Duration
 	asks             int    // consultas ao conselheiro neste pedido
 	notice           string // recado para o modelo na próxima mensagem
 }
@@ -770,15 +773,13 @@ func (a *app) tool(c call) (result string, abort bool) {
 		if a.asks++; a.asks > maxAsks {
 			return fail("advisor limit for this request reached; go on with the advice you have", false)
 		}
-		name = "Advisor · " + a.adv.model
-		advice, abort, err := a.consult(p.Question)
+		advice, abort, err := a.consult(consultation{title: "Advisor · " + a.adv.String() + " · asked by " + a.model, ask: p.Question, question: p.Question, lines: 12})
 		if abort {
-			return fail("interrupted by user", true)
+			return "interrupted by user", true
 		}
 		if err != nil {
-			return fail("error: "+err.Error(), false)
+			return "error: " + err.Error(), false
 		}
-		finish(true, advice)
 		return advice, false
 	}
 	return fail("error: unknown tool "+c.Function.Name, false)
@@ -1222,7 +1223,7 @@ func (a *app) sessions() (out []session) {
 				if t, ok := strings.CutPrefix(m.Content, summaryNote); ok {
 					s.first = "(summary) " + t
 				} else {
-					s.first = harnessNote.ReplaceAllString(m.Content, "")
+					s.first = userText(m.Content)
 				}
 				s.first = strings.Join(strings.Fields(s.first), " ")
 			}
@@ -1292,7 +1293,7 @@ func (a *app) resume(path string) error {
 	a.closeTurn("[session interrupted]")
 	for _, m := range a.msgs {
 		if m.Role == "user" && !strings.HasPrefix(m.Content, "[harness]") {
-			m.Content = harnessNote.ReplaceAllString(m.Content, "")
+			m.Content = userText(m.Content)
 			a.hist = append(a.hist, m.Content)
 			a.hi = len(a.hist)
 		}
@@ -1302,7 +1303,7 @@ func (a *app) resume(path string) error {
 			continue
 		}
 		if m.Role == "user" {
-			a.userMsg(harnessNote.ReplaceAllString(m.Content, ""))
+			a.userMsg(userText(m.Content))
 		} else if m.Role == "assistant" && m.Content != "" {
 			a.text(m.Content)
 			a.textEnd()
@@ -1331,6 +1332,7 @@ func (a *app) closeTurn(note string) {
 
 // turn roda até o modelo terminar; false = interrompido ou com falha.
 func (a *app) turn(input string) (done bool) {
+	request := input
 	a.userMsg(input)
 	a.since, a.toks = time.Now(), 0
 	a.verb = verbs[int(a.since.Unix())%len(verbs)]
@@ -1342,11 +1344,25 @@ func (a *app) turn(input string) (done bool) {
 	}
 	a.sentMode = a.mode
 	input, a.notice = a.notice+input, ""
-	a.asks = 0
+	a.asks, a.consults, a.consultT = 0, 0, 0
 	a.undos = append(a.undos, map[string]*edited{})
-	a.add(msg{Role: "user", Content: input})
 	stopped := func() { a.emit(dim + "  ⎿  " + red + "Interrupted" + dim + " · what should I do instead?") }
-	since, fails, redraws := time.Now(), 0, 0
+	a.unwatched = false
+	if a.supervised() {
+		advice, abort := a.supervise("before starting", guideAsk+input, false)
+		if abort {
+			a.add(msg{Role: "user", Content: input})
+			stopped()
+			a.closeTurn("[interrupted by user]")
+			return false
+		}
+		if advice != "" {
+			input += guideNote + advice
+		}
+	}
+	a.add(msg{Role: "user", Content: input})
+	since, fails, redraws, fixes := time.Now(), 0, 0, 0
+	worked := a.mode == modePlan // o plano também passa pela revisão
 	a.diagErr = ""
 	for {
 		m, err := a.complete()
@@ -1368,6 +1384,7 @@ func (a *app) turn(input string) (done bool) {
 		a.add(m)
 		if len(m.ToolCalls) > 0 {
 			for _, c := range m.ToolCalls {
+				worked = worked || slices.Contains([]string{"bash", "edit", "write"}, c.Function.Name)
 				r, abort := a.tool(c)
 				a.add(msg{Role: "tool", ToolCallID: c.ID, Content: r})
 				if abort {
@@ -1390,8 +1407,25 @@ func (a *app) turn(input string) (done bool) {
 			}
 		}
 		failure, abort := a.check(since)
+		if failure == "" && !abort && worked && a.supervised() {
+			var fix string
+			if fix, abort = a.review(request); abort {
+				stopped()
+				return false
+			}
+			if fix != "" {
+				if fixes++; fixes > maxFixes {
+					a.emit("")
+					a.say(red, "✗ The supervisor still does not approve after %d fixes: this is NOT done.", maxFixes)
+					a.emit("\n" + dim + "✻ Stopped after " + dur(time.Since(a.since)) + a.adviceSummary())
+					return false
+				}
+				a.add(msg{Role: "user", Content: "[harness] O supervisor revisou o trabalho e ele ainda não está pronto. Corrija e confira:\n" + fix})
+				continue
+			}
+		}
 		if failure == "" || abort {
-			a.emit("\n" + dim + "✻ Done in " + dur(time.Since(a.since)))
+			a.emit("\n" + dim + "✻ Done in " + dur(time.Since(a.since)) + a.adviceSummary())
 			if a.nctx > 0 && a.used >= a.nctx*8/10 {
 				a.say(warn, "Context is %d%% full: /compact replaces the conversation with a summary", 100*a.used/a.nctx)
 			}
@@ -1401,6 +1435,16 @@ func (a *app) turn(input string) (done bool) {
 			a.emit("")
 			a.say(red, "✗ The test still fails after 3 fixes: this is NOT done.")
 			return false
+		}
+		if fails == 2 && a.supervised() { // o modelo local está travado
+			advice, abort := a.supervise("the test failed twice", "O teste falhou de novo depois da correção do agente. Diga a causa e a correção.\n\n"+failure, false)
+			if abort {
+				stopped()
+				return false
+			}
+			if advice != "" {
+				failure += "\n\nOrientação do supervisor:\n" + advice
+			}
 		}
 		a.add(msg{Role: "user", Content: failure})
 	}

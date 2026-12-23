@@ -55,8 +55,9 @@ type ui struct {
 	help  bool
 	queue []string // mensagens enviadas enquanto o modelo trabalha
 
-	pend   string // bloco em andamento, já formatado em linhas
-	busy   string // texto do spinner; "" = parado
+	live   func() string // bloco que se redesenha sozinho; vale mais que pend
+	pend   string        // bloco em andamento, já formatado em linhas
+	busy   string        // texto do spinner; "" = parado
 	since  time.Time
 	toks   int
 	dlg    *dialog
@@ -78,7 +79,7 @@ type ui struct {
 var commands = []struct{ name, desc string }{
 	{"/model", "switch model"},
 	{"/think", "set thinking level"},
-	{"/advisor", "choose a stronger model for advice, or ask it a question"},
+	{"/advisor", "stronger model for advice or as supervisor, or ask it a question"},
 	{"/verify", "set the project test command (off to disable)"},
 	{"/resume", "open another conversation of this folder"},
 	{"/undo", "undo the file edits of the last request"},
@@ -314,7 +315,9 @@ var spinFrames = []rune("·✢✳✶✻✽✻✶✳✢")
 func (a *app) view() (rows []string, cr, cc int) {
 	w, h := size()
 	var top, bot []string
-	if a.pend != "" {
+	if a.live != nil {
+		top = strings.Split(a.live(), "\n")
+	} else if a.pend != "" {
 		top = strings.Split(a.pend, "\n")
 	}
 	if a.busy != "" && a.dlg == nil {
@@ -444,6 +447,9 @@ func (a *app) footer(w int) (rows []string) {
 		left = teal + "  ⏸ plan mode" + dim + " (shift+tab to cycle)" + reset
 	}
 	var info []string
+	if a.adv.super {
+		info = append(info, "supervisor "+a.adv.model)
+	}
 	if a.nctx > 0 && a.used > 0 {
 		info = append(info, fmt.Sprintf("%d%% context", 100*a.used/a.nctx))
 	}
