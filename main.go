@@ -146,6 +146,10 @@ func (a *app) body() []byte {
 		"tools":                json.RawMessage(toolsJSON),
 		"messages":             append([]msg{{Role: "system", Content: sys}}, a.msgs...),
 	}
+	// nem todo template entende reasoning_effort; o orçamento o llama-server corta em qualquer modelo
+	if n := map[string]int{"low": 2048, "high": 16384}[a.think]; n > 0 {
+		m["thinking_budget_tokens"] = n
+	}
 	if a.think == "off" && strings.HasPrefix(a.model, "qwen4") { // sampling do model card sem thinking
 		m["temperature"], m["top_p"], m["presence_penalty"] = 0.7, 0.8, 1.5
 	}

@@ -296,3 +296,15 @@ func TestMermaid(t *testing.T) {
 		t.Errorf("%d chamadas, diagErr %q", n, a.diagErr)
 	}
 }
+
+func TestThinkBudget(t *testing.T) {
+	a := testApp(t)
+	for lvl, want := range map[string]any{"off": nil, "low": 2048.0, "high": 16384.0, "xhigh": nil} {
+		a.think = lvl
+		var m map[string]any
+		json.Unmarshal(a.body(), &m)
+		if m["thinking_budget_tokens"] != want {
+			t.Errorf("%s: %v", lvl, m["thinking_budget_tokens"])
+		}
+	}
+}
