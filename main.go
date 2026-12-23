@@ -1057,6 +1057,7 @@ func (a *app) changed(t time.Time) (out []string) {
 	if a.wideCwd() {
 		return nil // ponytail: na home não há "projeto" para testar
 	}
+	t = t.Add(-20 * time.Millisecond) // a data do arquivo vem de um relógio do kernel alguns ms atrasado
 	seen := 0
 	filepath.WalkDir(a.cwd, func(p string, d os.DirEntry, err error) error {
 		if seen++; err != nil || seen > 50000 {
